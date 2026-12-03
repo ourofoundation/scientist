@@ -81,10 +81,15 @@ whole.
    top option or override it. Open this session's `log.md` entry with a
    `Chose:` line saying which, and why if it isn't option 1.
 
-   When the user names the direction, that is the choice: `Chose:` records
-   their words and how they sit against the last `Next`. When they ask for
-   something new without naming it, `Chose:` states the question, and the
-   family is picked after step 2's research, not before it.
+   When the user starts a new loop without naming a task, assume the goal
+   is to find new candidates — prioritize new chemistries or search spaces
+   rather than hardening standing leads, unless the user asks to harden or
+   verify one. When the user names the direction, that is the choice:
+   `Chose:` records their words and how they sit against the last `Next`.
+   When they ask for something new without naming it, `Chose:` states the
+   question (and notes in one line which checks stay open on standing
+   `measured` cells), and the family is picked after step 2's research,
+   not before it.
 
 If the notebook does not exist yet, run
 `python lab/skill/scripts/notebook.py init`.
@@ -146,13 +151,21 @@ which candidate looks best. A good experiment tells hypotheses apart, and
 its result would change what you do next.
 
 Kinds of moves:
-- **Explore**: generate structures in a chemical system (GGen explore, or
-  another generator).
+- **Explore**: generate structures in a chemical system (GGen `explore` or
+  `generate`, or another generator). Pass `use_prototypes: true` when
+  complex structure types are in play (blends chemically ranked near-hull
+  prototypes up to 60 atoms alongside PyXtal) and `refine_hull: true` on
+  `explore` for Stage 2 swap/distortion refinement of near-hull phases.
 - **Build**: start from a parent you know (a database or literature
   structure, or your own earlier candidate) and change it on purpose:
-  a substitution on one site, an interstitial, strain, an ordering. This is
-  the move for testing a mechanism. It is usually better than a blind
-  explore once you have a lead.
+  a substitution or vacancy on one site, an interstitial in a void,
+  strain, or a competing ordering. This is the move for testing a
+  mechanism, and it is usually better than a blind explore once you have a
+  lead. For single-parent site preference, void scanning, or ordering
+  refinement, GGen's synchronous GPU routes (`decorate`, `interstitial`,
+  `refine` in [routes.md](routes.md)) relax and rank all symmetry-distinct
+  variants in seconds; keep exact custom edits and large multi-parent
+  batches in local pymatgen scripts + `screen.py`.
 - **Transfer**: take a lever from the campaign's Levers table
   (`campaign.md`) and apply it in a host where it has not been tried. A
   lever is a change that moved a property for a reason you can state.
@@ -240,10 +253,12 @@ For every experiment:
    (ids are in [routes.md](routes.md)) the first time you use it in a
    session. Pass structures as `input_assets`, never as hand-built file
    objects. Note the source license of any database structure (routes.md).
-3. `execute_route(...)` with `notify="failure"`, plus the campaign's
-   `org_id` and `team_id`. Use `wait=false` for anything that takes minutes
-   or more. Straight after the call, append the `running` line with the
-   `action_id`.
+3. `execute_route(...)` (or `ouro.routes.execute` / `use` in scripts) with
+   `notify="failure"` (never leave `notify` unset — the default notifies
+   the user on every finished action; use `notify="none"` for large
+   screening batches), plus the campaign's `org_id` and `team_id`. Use
+   `wait=false` for anything that takes minutes or more. Straight after
+   the call, append the `running` line with the `action_id`.
 4. To wait on a run, use `get_action(id=..., wait=true)`. The
    `ouro action wait` command that route results suggest needs
    `OURO_API_KEY` in the shell; the repo's `.env` holds it, so source that
@@ -265,10 +280,13 @@ end is not a compound. Run it in this order:
 
 1. **Pool.** Substitute into near-hull structures that someone has made
    (`crystal.py prototypes find --made`), or change a lead on purpose (fill
-   a cage, put a second metal on one of two distinct sites, swap a
-   metalloid). In intermetallic systems the databases already cover, blind
-   generator explores have not paid; read the search-tactics learnings
-   before spending on one.
+   a cage with GGen `interstitial`, put a second metal on distinct sites
+   with GGen `decorate`, test orderings with `refine`, or build a large
+   batch locally). In intermetallic systems the databases already cover,
+   blind unseeded generator explores have not paid (learnings L196, L252,
+   L253); if you run GGen `explore` or `generate`, use `use_prototypes: true`
+   (and `refine_hull: true` on `explore`) when complex types matter, and
+   read the search-tactics learnings before spending on a wide explore.
 2. **Screen** with `screen.py run`: free, Orb relaxation and hull distance,
    nothing becomes an asset.
 3. **Classify** the cells within 25 meV/atom with `crystal.py classify`
@@ -387,30 +405,42 @@ The checks, which are the table's columns:
 - **Arrangement.** The claim belongs to the composition, not to one cell:
   the lowest-energy arrangement of the substituent found is the one
   measured, or a second arrangement agrees, and the magnetic ground state
-  was compared with the competing orders.
+  was compared with the competing orders. **Exhaustive site-ordering audit
+  (L303):** before claiming a sublattice ground state (e.g. `8f` vs `8j` in
+  `ThMn₁₂`), enumerate *all* symmetry-distinct orderings of each
+  substitution class rather than comparing 1-vs-1 — a single `8j` cell can
+  sit above `8f` while another symmetry-distinct `8j` ordering sits below
+  it. When competing orderings lie within ~2–3 meV/atom, Boltzmann-average
+  `K₁` across all low-lying orderings rather than quoting only the best
+  one. GGen's `refine` (and `decorate` for substituent site preference) is
+  the cheapest first pass for competing orderings on Orb v3 before spending
+  DFT on an arrangement.
 - **Makeability.** The cheap gate: what the parent turns into on cooling,
   and whether the additive has somewhere it would rather be. Passing means
   nothing rules the compound out, not that it can be made.
 - **Novelty.** The novelty route on the final cell, and a literature
   search for the formula and the structure type ([research.md](research.md)).
 
-**Harden before you explore.** When a candidate reaches `measured`, the
-next experiments are its open checks, before any new family is opened.
-Order them by what is cheapest and most likely to fail. The first campaign
-called a cell met for 24 loops, through posts and a write-up, before its
-stability check ran; the check came back unsettled.
+**New loops explore; checks gate `met`.** A new loop's default job is to
+find new candidates in new chemistries or search spaces — do not block
+exploration to harden an earlier loop's `measured` cells unless the user
+asks for hardening or verification. Keep every open check honest in
+`campaign.md` Status and the claims table, and say in one line which
+checks stay open when starting an exploration loop. A candidate stays on
+`measured` (never `met`) until every check in its row has passed — the
+first campaign called a cell met for 24 loops before its stability check
+ran and came back unsettled.
 
-The rule has three ways out, so it cannot pin a campaign to one cell:
+When you do run checks on a `measured` cell (because the user asked, or
+to finish a candidate you just found):
 
-- A check fails. The claim is over: take the row out of the table, and
+- Order them by what is cheapest and most likely to fail.
+- If a check fails, the claim is over: take the row out of the table, and
   say what failed in the candidate's bullet and in its Map row. A cell
   with a failed check is not hardened any further.
-- A check cannot be run now: it needs the user's word, a budget the loop
-  does not have, or a route that does not exist. Ask once, with the cost.
-  Until the answer comes the candidate stays on `measured` with the open
-  check named in Status, and the session is free to explore.
-- The user asks for exploration. Say in one line which checks stay open
-  on which cell, then explore.
+- If a check cannot be run now (needs the user's word, a budget the loop
+  does not have, or a route that does not exist), ask once with the cost
+  and leave the cell on `measured` with the open check named in Status.
 
 `notebook.py check` reports any place the notebook says met and the table
 does not.
@@ -494,10 +524,17 @@ wider than the campaign's visibility, without asking.
 - Never discard a relaxed structure because it missed a requested symmetry
   or system. Filters narrow what you report, not what you keep.
 - Stay inside the budget in `campaign.md`. Record each run's `cost` in the
-  ledger. Org-paid runs report none, so estimate it from run time × the
-  rate in routes.md and mark it `cost_estimated`. Check
+  ledger. Org-paid / creator-owned runs record their waived list price in
+  `action.metadata["waived_charge"]` (`action.cost_usd` in `ouro-py`, `cost`
+  with `waived: true` in `get_action`); estimate from run time × the rate in
+  routes.md and mark `cost_estimated` only when that field is absent. Check
   `python lab/skill/scripts/notebook.py spend <campaign>` before every
   expensive run.
 - Non-commercial structures (GNoME, MP BY-NC) may be measured by any route,
   but what you derive from them keeps the license and is never priced. See
   routes.md.
+- Notify only on error. Pass `notify="failure"` on every route execution —
+  whether via MCP `execute_route`, `ouro-py` (`ouro.routes.execute` /
+  `use`), or HTTP (`Ouro-Notify: failure`) — and `notify="none"` in large
+  screening batches, so the user isn't flooded with completion
+  notifications.

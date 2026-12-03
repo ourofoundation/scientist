@@ -148,7 +148,15 @@ def plan(args) -> None:
                 if key in cells:
                     key = f"{key}_{row['space_group'].replace('/', '')}"
                 role = "element" if len(Composition(row["formula"]).elements) == 1 else "competitor"
-                add(key, Structure.from_str(cif, fmt="cif"), role, f"{row['source']}:{row['source_id']} ({surface} hull of {label})")
+                cand_struct = Structure.from_str(cif, fmt="cif")
+                cand_prim = prepared(cand_struct)
+                if args.max_competitor_atoms and role != "target" and len(cand_prim) > args.max_competitor_atoms:
+                    print(
+                        f"  skipped large {role} {key} ({len(cand_prim)} atoms > --max-competitor-atoms {args.max_competitor_atoms}; "
+                        f"{row['source']}:{row['source_id']}): check separately or raise cap"
+                    )
+                    continue
+                add(key, cand_struct, role, f"{row['source']}:{row['source_id']} ({surface} hull of {label})")
     for item in args.add or []:
         label, path = item.split("=", 1)
         add(label, Structure.from_file(path), "competitor", f"added by hand: {path}")
@@ -159,13 +167,34 @@ def plan(args) -> None:
         print(f"Basis {args.basis} for every phase of this plan. The default is {SETTINGS['basis_size']}: this needs the user's word.")
     low = sum(c["seconds"][0] for c in cells.values())
     high = sum(c["seconds"][1] for c in cells.values())
+    large_competitors = []
+    small_competitors = []
     for c in cells.values():
-        flag = "  over the 3600 s cap at the slow end: expect a resume" if c["seconds"][1] > CAP_SECONDS else ""
+        flags = []
+        if c["seconds"][1] > CAP_SECONDS:
+            flags.append("over the 3600 s cap at the slow end: expect a resume")
+        if c["role"] != "target" and c["natoms"] > 20:
+            flags.append(">20 atoms: slow competitor; consider --max-competitor-atoms or verify separately")
+            large_competitors.append(c["label"])
+        elif c["role"] != "target" and c["natoms"] <= 14:
+            small_competitors.append(c["label"])
+        flag = ("  [" + "; ".join(flags) + "]") if flags else ""
         print(f"{c['role']:10s} {c['label']:22s} {c['natoms']:3d} atoms  {c['sg']:10s} {c['source']}{flag}")
     print(
         f"\n{len(cells)} single points, about ${low * RATE['scf']:.2f}-{high * RATE['scf']:.2f} "
         f"(relaxations: several times that; they moved margins by under 2 meV/atom so far)."
     )
+    if small_competitors:
+        print(
+            f"Tip: {len(small_competitors)} small competitor(s) (<= 14 atoms: {', '.join(small_competitors)}) "
+            "are cheap to relax — pass `--relax` on `submit` so the balance compares all-relaxed zero-stress cells "
+            "instead of mixing relaxed targets with unrelaxed MP geometries."
+        )
+    if large_competitors:
+        print(
+            f"Note: {len(large_competitors)} competitor(s) exceed 20 atoms ({', '.join(large_competitors)}); "
+            "re-plan with `--max-competitor-atoms 20` if you want to defer them."
+        )
     if any(c["role"] == "element" for c in cells.values()):
         print("An elemental reference is in the set: its balance is uncalibrated here (L199).")
     print(f"Plan: {out / 'plan.json'}. Add unlisted competitors with --add before submitting.")
@@ -185,6 +214,14 @@ def submit(args) -> None:
     planned, state, state_path = load(out)
     kind = "relax" if args.relax else "scf"
     todo = [c for c in planned["cells"] if state.get(c["label"], {}).get(kind, {}).get("status") != "success"]
+    if not args.relax:
+        small = [c["label"] for c in todo if c["role"] != "target" and c["natoms"] <= 14]
+        if small:
+            print(
+                f"Reminder: submitting single points (`scf`), not `--relax`. Small competitors "
+                f"(<= 14 atoms: {', '.join(small)}) are cheap to relax with `--relax` for an "
+                "all-relaxed zero-stress balance."
+            )
     if not args.yes:
         sys.exit(f"{len(todo)} DFT runs would start. This spends money: pass --yes once the budget allows it.")
     ouro = labtools.client()
@@ -269,21 +306,32 @@ def collect(args) -> None:
                     started, finished = getattr(action, "started_at", None), getattr(action, "finished_at", None)
                     if started and finished:
                         run["seconds"] = (finished - started).total_seconds()
+                    actual_cost = getattr(action, "cost_usd", None)
+                    if actual_cost is not None:
+                        run["cost_usd"] = round(float(actual_cost), 3)
+                        run["cost_waived"] = bool((getattr(action, "cost", None) or {}).get("waived"))
+                    elif run.get("seconds") is not None:
                         run["cost_usd_estimated"] = round(run["seconds"] * RATE[kind], 3)
             result = run.get("result", {})
             energy = result.get("final_energy_ev", result.get("total_energy_ev"))
             moment = result.get("final_total_mag_uB", result.get("total_magnetic_moment_uB"))
+            cost_val = run.get("cost_usd", run.get("cost_usd_estimated"))
             print(
                 f"{label:22s} {kind:5s} {run['status']:10s} "
-                + (f"E {energy:.4f} eV  M {moment} uB  fmax {result.get('max_force_ev_a')}  ${run.get('cost_usd_estimated')}" if energy is not None else "")
+                + (f"E {energy:.4f} eV  M {moment} uB  fmax {result.get('max_force_ev_a')}  ${cost_val}" if energy is not None else "")
                 + ("  not charged; resubmit with the same body to resume" if run["status"] == "timed-out" else "")
             )
             report = seed_report(run)
             if report:
                 print(f"{'':22s} {report}")
     state_path.write_text(json.dumps(state, indent=1))
-    spent = sum(r.get("cost_usd_estimated") or 0 for e in state.values() for r in (e.get("scf"), e.get("relax")) if r)
-    print(f"\nEstimated spend so far: ${spent:.2f} (seconds x rate; record it with cost_estimated).")
+    spent = sum(
+        (r.get("cost_usd") if r.get("cost_usd") is not None else r.get("cost_usd_estimated") or 0)
+        for e in state.values()
+        for r in (e.get("scf"), e.get("relax"))
+        if r
+    )
+    print(f"\nTotal spend so far: ${spent:.2f} (from action cost/waived_charge, else seconds x rate).")
 
 
 def lowest_combination(energies: dict[str, tuple[Composition, float]], target: str, pool: list[str]):
@@ -353,6 +401,10 @@ def main() -> None:
     p.add_argument(
         "--basis", choices=("DZP", "TZDP"), default=SETTINGS["basis_size"],
         help="basis for every phase of the balance (default DZP; TZDP needs the user's word)",
+    )
+    p.add_argument(
+        "--max-competitor-atoms", type=int, default=None,
+        help="skip database competitors whose primitive cell exceeds this atom count (e.g. 20)",
     )
     s = sub.add_parser("submit")
     s.add_argument("--campaign", required=True)

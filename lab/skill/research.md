@@ -90,6 +90,14 @@ Record it as a `kind: "novelty"` experiment.
 - **Let measurements overrule papers.** If a route result disagrees with
   the literature, first check the route on a calibration material. If the
   route holds up, the disagreement is a finding: write it down.
+- **Audit all symmetry-distinct orderings before claiming a site ground
+  state (L303).** Comparing one representative `site A` cell against one
+  `site B` cell can invert the true ordering: enumerate every
+  symmetry-distinct arrangement of each substitution class (e.g. all
+  `2f0j`, `1f1j`, and `0f2j` cells in 1:12), screen them on Orb, and check
+  the lowest of *each* class in DFT. When multiple orderings sit within
+  ~2–3 meV/atom, report the finite-temperature Boltzmann average of the
+  headline property across them alongside the best-cell value.
 - **Know when the literature helps.** `notebook.py calibration` splits
   prediction accuracy by `literature-backed` and `no-precedent`. Weigh the
   literature by how well it has predicted results in this campaign.
